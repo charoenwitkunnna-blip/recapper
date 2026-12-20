@@ -16,7 +16,6 @@ import concurrent.futures
 import shutil
 import math
 import threading
-import random
 from kokoro_onnx import Kokoro
 
 # ================= CONFIGURATION =================
@@ -116,11 +115,10 @@ GEMINI_MODELS = [
 if not GEMINI_MODELS:
     GEMINI_MODELS = ["gemini-helium", "gemini-4-hydrogen"]
 GEMINI_MODEL = GEMINI_MODELS[0]
-GEMINI_THINKING_LEVEL = (os.environ.get("GEMINI_THINKING_LEVEL") or "MEDIUM").strip().upper()
 GEMINI_TIMEOUT = 180
 def gemini_endpoint(model):
     return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-print(f"[i] Loaded {len(GEMINI_API_KEYS)} Gemini API key(s); models={','.join(GEMINI_MODELS)}; thinking={GEMINI_THINKING_LEVEL}")
+print(f"[i] Loaded {len(GEMINI_API_KEYS)} Gemini API key(s); models={','.join(GEMINI_MODELS)}")
 
 def describe_error(exc):
     """Type-only error description: requests embeds the request URL (and API key) in str(exc)."""
@@ -431,26 +429,14 @@ def process_chapter(chapter_url):
             "panels": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {"image_index": {"type": "INTEGER"}, "start_mark": {"type": "NUMBER"}, "end_mark": {"type": "NUMBER"}, "narration": {"type": "STRING"}, "effect": {"type": "STRING", "enum":["zoom_in", "zoom_out", "pan_down", "pan_up"]}}, "required":["image_index", "start_mark", "end_mark", "narration", "effect"]}}
         }, "required":["new_characters", "panels"]
     }
-    def pick_random_key(rejected, exclude=None):
-        candidates = [i for i in range(len(GEMINI_API_KEYS)) if i not in rejected]
-        if not candidates:
-            return 0
-        if exclude is not None and len(candidates) > 1 and exclude in candidates:
-            candidates.remove(exclude)
-        return random.choice(candidates)
-
-    script_data, current_model, rejected_keys = None, 0, set()
-    current_key = pick_random_key(rejected_keys)
-    transient_retries = 0
+    payload = {"contents":[{"parts":[{"text": prompt}] + parts}], "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
+    
+    script_data, current_key, current_model, rejected_keys = None, 0, 0, set()
     for attempt in range(15):
         if len(rejected_keys) >= len(GEMINI_API_KEYS):
             print(f"[{chap_num}] All {len(GEMINI_API_KEYS)} API key(s) were rejected (401/403). Giving up on this chapter.")
             break
         active_model = GEMINI_MODELS[current_model]
-        gen_config = {"responseMimeType": "application/json", "responseSchema": schema}
-        if GEMINI_THINKING_LEVEL and ("helium" in active_model.lower() or "hydrogen" in active_model.lower()):
-            gen_config["thinkingConfig"] = {"thinkingLevel": GEMINI_THINKING_LEVEL}
-        payload = {"contents":[{"parts":[{"text": prompt}] + parts}], "generationConfig": gen_config}
         try:
             # Key goes in a header, never in the URL: requests embeds the URL in
             # exception messages, and these logs are public.
@@ -461,8 +447,8 @@ def process_chapter(chapter_url):
                 headers={"x-goog-api-key": GEMINI_API_KEYS[current_key]},
             )
         except requests.exceptions.RequestException as e:
-            print(f"[{chap_num}] Network error on {active_model} ({describe_error(e)}). Picking random key and rotating model.")
-            current_key = pick_random_key(rejected_keys, exclude=current_key)
+            print(f"[{chap_num}] Network error on {active_model} ({describe_error(e)}). Rotating key and model.")
+            current_key = (current_key + 1) % len(GEMINI_API_KEYS)
             current_model = (current_model + 1) % len(GEMINI_MODELS)
             time.sleep(min(60, 2 * (attempt + 1)))
             continue
@@ -486,23 +472,19 @@ def process_chapter(chapter_url):
             print(f"[{chap_num}] Error 400 (Bad Request) on {active_model}. Prompt issue. Retrying with same key...")
             time.sleep(2)
         elif res.status_code in (401, 403):
-            print(f"[{chap_num}] Error {res.status_code} (key rejected). Picking random key...")
+            print(f"[{chap_num}] Error {res.status_code} (key rejected). Rotating key...")
             rejected_keys.add(current_key)
-            current_key = pick_random_key(rejected_keys)
+            current_key = (current_key + 1) % len(GEMINI_API_KEYS)
             time.sleep(2)
         elif res.status_code == 404:
             print(f"[{chap_num}] Error 404 (model {active_model} not found/unavailable). Rotating model...")
             current_model = (current_model + 1) % len(GEMINI_MODELS)
             time.sleep(2)
         else:
-            transient_retries += 1
             retry_after = res.headers.get("retry-after", "")
-            if retry_after.isdigit():
-                delay = min(60, max(2, int(retry_after)))
-            else:
-                delay = min(60.0, (2 ** min(transient_retries, 5)) + random.uniform(0, 2))
-            print(f"[{chap_num}] Error {res.status_code} on {active_model} (Rate Limit/Unavailable). Picking random key and rotating model, waiting {delay:.1f}s...")
-            current_key = pick_random_key(rejected_keys, exclude=current_key)
+            delay = min(60, max(2, int(retry_after))) if retry_after.isdigit() else 2
+            print(f"[{chap_num}] Error {res.status_code} on {active_model} (Rate Limit/Unavailable). Rotating key and model, waiting {delay}s...")
+            current_key = (current_key + 1) % len(GEMINI_API_KEYS)
             current_model = (current_model + 1) % len(GEMINI_MODELS)
             time.sleep(delay)
 
