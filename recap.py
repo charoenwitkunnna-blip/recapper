@@ -107,10 +107,18 @@ for _name in [n for n in os.environ if n.startswith("GEMINI_API_KEY") or n == "A
     os.environ.pop(_name, None)
 CHILD_ENV = dict(os.environ)
 
-GEMINI_MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
-GEMINI_ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+GEMINI_MODELS = [
+    m.strip()
+    for m in (os.environ.get("GEMINI_MODEL") or "gemini-helium,gemini-4-hydrogen").split(",")
+    if m.strip()
+]
+if not GEMINI_MODELS:
+    GEMINI_MODELS = ["gemini-helium", "gemini-4-hydrogen"]
+GEMINI_MODEL = GEMINI_MODELS[0]
 GEMINI_TIMEOUT = 180
-print(f"[i] Loaded {len(GEMINI_API_KEYS)} Gemini API key(s); model={GEMINI_MODEL}")
+def gemini_endpoint(model):
+    return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+print(f"[i] Loaded {len(GEMINI_API_KEYS)} Gemini API key(s); models={','.join(GEMINI_MODELS)}")
 
 def describe_error(exc):
     """Type-only error description: requests embeds the request URL (and API key) in str(exc)."""
@@ -423,23 +431,25 @@ def process_chapter(chapter_url):
     }
     payload = {"contents":[{"parts":[{"text": prompt}] + parts}], "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema}}
     
-    script_data, current_key, rejected_keys = None, 0, set()
+    script_data, current_key, current_model, rejected_keys = None, 0, 0, set()
     for attempt in range(15):
         if len(rejected_keys) >= len(GEMINI_API_KEYS):
             print(f"[{chap_num}] All {len(GEMINI_API_KEYS)} API key(s) were rejected (401/403). Giving up on this chapter.")
             break
+        active_model = GEMINI_MODELS[current_model]
         try:
             # Key goes in a header, never in the URL: requests embeds the URL in
             # exception messages, and these logs are public.
             res = requests.post(
-                GEMINI_ENDPOINT,
+                gemini_endpoint(active_model),
                 json=payload,
                 timeout=GEMINI_TIMEOUT,
                 headers={"x-goog-api-key": GEMINI_API_KEYS[current_key]},
             )
         except requests.exceptions.RequestException as e:
-            print(f"[{chap_num}] Network error ({describe_error(e)}). Rotating key.")
+            print(f"[{chap_num}] Network error on {active_model} ({describe_error(e)}). Rotating key and model.")
             current_key = (current_key + 1) % len(GEMINI_API_KEYS)
+            current_model = (current_model + 1) % len(GEMINI_MODELS)
             time.sleep(min(60, 2 * (attempt + 1)))
             continue
 
@@ -447,28 +457,35 @@ def process_chapter(chapter_url):
             try:
                 candidate = res.json()['candidates'][0]
                 finish = candidate.get('finishReason', '')
-                raw_text = candidate['content']['parts'][0]['text']
+                parts_list = candidate['content']['parts']
+                raw_text = next((p['text'] for p in parts_list if 'text' in p and not p.get('thought')), parts_list[0]['text'])
                 start_idx, end_idx = raw_text.find('{'), raw_text.rfind('}')
                 if start_idx != -1 and end_idx != -1:
                     script_data = json.loads(raw_text[start_idx:end_idx+1])
+                    print(f"[{chap_num}] Script generated with {active_model}.")
                     break
-                print(f"[{chap_num}] Response contained no JSON object (finishReason={finish or 'unknown'}). Retrying.")
+                print(f"[{chap_num}] Response from {active_model} contained no JSON object (finishReason={finish or 'unknown'}). Retrying.")
             except (KeyError, IndexError, TypeError, ValueError) as e:
-                print(f"[{chap_num}] Unusable response ({describe_error(e)}). Retrying.")
+                print(f"[{chap_num}] Unusable response from {active_model} ({describe_error(e)}). Retrying.")
             time.sleep(2)
         elif res.status_code == 400:
-            print(f"[{chap_num}] Error 400 (Bad Request). Prompt issue. Retrying with same key...")
+            print(f"[{chap_num}] Error 400 (Bad Request) on {active_model}. Prompt issue. Retrying with same key...")
             time.sleep(2)
         elif res.status_code in (401, 403):
             print(f"[{chap_num}] Error {res.status_code} (key rejected). Rotating key...")
             rejected_keys.add(current_key)
             current_key = (current_key + 1) % len(GEMINI_API_KEYS)
             time.sleep(2)
+        elif res.status_code == 404:
+            print(f"[{chap_num}] Error 404 (model {active_model} not found/unavailable). Rotating model...")
+            current_model = (current_model + 1) % len(GEMINI_MODELS)
+            time.sleep(2)
         else:
             retry_after = res.headers.get("retry-after", "")
             delay = min(60, max(2, int(retry_after))) if retry_after.isdigit() else 2
-            print(f"[{chap_num}] Error {res.status_code} (Rate Limit/Unavailable). Rotating key, waiting {delay}s...")
+            print(f"[{chap_num}] Error {res.status_code} on {active_model} (Rate Limit/Unavailable). Rotating key and model, waiting {delay}s...")
             current_key = (current_key + 1) % len(GEMINI_API_KEYS)
+            current_model = (current_model + 1) % len(GEMINI_MODELS)
             time.sleep(delay)
 
     if not script_data:
